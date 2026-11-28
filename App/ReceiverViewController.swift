@@ -127,6 +127,46 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let browserCard = UIStackView()
     private let zeehoCard = UIStackView()
     private let zeehoCardStatus = UILabel()
+    /// 极核卡片里的实时状态：帧率 / 码率 / 编码档位。
+    /// 车型选择：原生下拉菜单（品牌 → 车型）。
+    private lazy var modelMenuButton: UIButton = {
+        let button = UIButton(type: .system)
+        var config = UIButton.Configuration.tinted()
+        config.image = UIImage(systemName: "chevron.down")
+        config.imagePlacement = .trailing
+        config.imagePadding = 4
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        config.cornerStyle = .capsule
+        config.titleLineBreakMode = .byTruncatingTail
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.preferredFont(forTextStyle: .footnote)
+            return outgoing
+        }
+        button.configuration = config
+        button.showsMenuAsPrimaryAction = true
+        button.titleLabel?.numberOfLines = 1
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return button
+    }()
+    let zeehoStatsLabel = UILabel()
+    /// 极核卡片标题（随车型变化：品牌+型号+仪表连接）。
+    var zeehoCardTitleLabel: UILabel?
+    /// 外部输出（极核/春风/九号/台铃）必须先连上仪表，App 内才显示预览。
+    var awaitingOutputConnection = false
+    var outputConnected = false
+    /// 仪表断开后的自动重连计数（每次成功投屏清零，最多连续 5 次）。
+    var autoReconnectAttempts = 0
+    var autoReconnectScheduled = false
+    /// 本次会话是否已经因为“分辨率不匹配”自动换过车型（只换一次，避免来回跳）。
+    var mismatchFixAttempted = false
+    var waitsForExternalOutput: Bool {
+        outputMode != .browser && outputMode != .carLife && outputMode != .airPlay
+    }
+    /// 从日志里识别出的仪表信息（HUName / 上报分辨率）。
+    var meterName: String?
+    var meterSizeText: String?
     private let zeehoStatus = StatusLabel()
     private let zeehoAddressField = UITextField()
     private let zeehoSEPlusAddressField = UITextField()
@@ -139,6 +179,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let zeehoAE4iFrameRateControl = ChoiceMenu(items: ZeehoFrameRate.allCases.map(\.title))
     private let zeehoAE4iBitrateControl = ChoiceMenu(items: ZeehoBitrate.allCases.map(\.title))
     private let zeehoAE4iEncodeProfileControl = ChoiceMenu(items: ZeehoEncodeProfile.allCases.map(\.title))
+    /// 春风、极核 SE+：只加码率与编码档位（帧率仍由仪表协议决定）。
+    private let cfmotoBitrateControl = ChoiceMenu(items: ZeehoBitrate.allCases.map(\.title))
+    private let cfmotoEncodeProfileControl = ChoiceMenu(items: ZeehoEncodeProfile.allCases.map(\.title))
+    private let zeehoSEPlusBitrateControl = ChoiceMenu(items: ZeehoBitrate.allCases.map(\.title))
+    private let zeehoSEPlusEncodeProfileControl = ChoiceMenu(items: ZeehoEncodeProfile.allCases.map(\.title))
     private let audioRoutePicker: AVRoutePickerView = {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false
@@ -179,6 +224,26 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let index = max(0, min(zeehoAE4iEncodeProfileControl.selectedSegmentIndex, options.count - 1))
         return options[index]
     }
+    private var selectedCfmotoBitrate: ZeehoBitrate {
+        let options = ZeehoBitrate.allCases
+        let index = max(0, min(cfmotoBitrateControl.selectedSegmentIndex, options.count - 1))
+        return options[index]
+    }
+    private var selectedCfmotoEncodeProfile: ZeehoEncodeProfile {
+        let options = ZeehoEncodeProfile.allCases
+        let index = max(0, min(cfmotoEncodeProfileControl.selectedSegmentIndex, options.count - 1))
+        return options[index]
+    }
+    private var selectedZeehoSEPlusBitrate: ZeehoBitrate {
+        let options = ZeehoBitrate.allCases
+        let index = max(0, min(zeehoSEPlusBitrateControl.selectedSegmentIndex, options.count - 1))
+        return options[index]
+    }
+    private var selectedZeehoSEPlusEncodeProfile: ZeehoEncodeProfile {
+        let options = ZeehoEncodeProfile.allCases
+        let index = max(0, min(zeehoSEPlusEncodeProfileControl.selectedSegmentIndex, options.count - 1))
+        return options[index]
+    }
     private var usesAutomaticZeehoAddress: Bool {
         if outputMode == .zeehoSEPlus { return zeehoSEPlusAutomaticSwitch.isOn }
         return (outputMode == .zeeho || outputMode == .zeehoAE4i) && zeeho62AutomaticSwitch.isOn
@@ -187,6 +252,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         outputMode == .zeehoSEPlus ? zeehoSEPlusAddressField : zeehoAddressField
     }
     private func updateZeehoStatus(_ message: String) {
+        if message.contains(CWL("正在投屏")) { markOutputConnected() }
+        // 失败处理统一在原始错误日志那一侧触发（见 log 里的“极核连接失败（原始）”）。
+        if !message.hasPrefix(CWL("正在投屏")) {
+            if zeehoStatsLabel.text?.hasPrefix(CWL("诊断：")) != true { zeehoStatsLabel.isHidden = true }
+        }
         zeehoStatus.text = message
         zeehoCardStatus.text = message
     }
@@ -512,6 +582,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHint.numberOfLines = 0
         startupHint.adjustsFontForContentSizeCategory = true
         startupHint.isHidden = true
+        // 顶部「本机 CarPlay + 版本」标题行已隐藏（版本号在「关于」页）。
+        titleStack.isHidden = true
         let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, networkSummary])
         heroStack.axis = .vertical; heroStack.spacing = 14
         heroStack.isLayoutMarginsRelativeArrangement = true
@@ -599,7 +671,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         stack.addArrangedSubview(carLifeCard)
 
         configureConnectionCard(zeehoCard, title: "极核仪表连接", symbol: "scooter", color: .systemBlue,
-            instructions: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。"), status: zeehoCardStatus)
+            instructions: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。"), status: zeehoCardStatus,
+            onTitle: { [weak self] label in
+                self?.zeehoCardTitleLabel = label
+                self?.updateConnectionCardTitle()
+            })
+        zeehoStatsLabel.font = .preferredFont(forTextStyle: .footnote)
+        zeehoStatsLabel.textColor = .secondaryLabel
+        zeehoStatsLabel.numberOfLines = 0
+        zeehoStatsLabel.adjustsFontForContentSizeCategory = true
+        zeehoStatsLabel.isHidden = true
+        zeehoCard.addArrangedSubview(zeehoStatsLabel)
         let zeehoSettings = UIButton(type: .system)
         zeehoSettings.configuration = .tinted()
         zeehoSettings.configuration?.title = CWL("连接设置")
@@ -734,13 +816,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             do {
                 try self.videoSurface.enqueue(accessUnit: data, codec: codec)
                 if !self.displayedVideo {
-                    self.inlineVideoContainer.isHidden = false
+                    self.displayedVideo = true
+                    self.refreshInlinePreview()
                     self.displayedVideo = true; self.statusLabel.text = CWL("正在显示 CarPlay")
                     self.clearStartupHint()
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
                     self.videoActions.isHidden = false; self.controlBar.isHidden = false
                     self.pictureInPictureButton.isHidden = self.pausesLocalPreviewWhenInactive
+                    self.refreshInlinePreview()
                     self.log(CWL("视频已送入本机显示层"))
                     if UIDevice.current.userInterfaceIdiom == .pad { self.showFullscreen() }
                     self.updatePictureInPicturePolicy()
@@ -772,6 +856,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onZeehoState = { [weak self] message in
             guard let self, self.running, self.outputMode.zeehoProfile != nil else { return }
             self.updateZeehoStatus(message)
+        }
+        receiver.onZeehoStats = { [weak self] fps, bitrate in
+            guard let self, self.running, self.outputMode.zeehoProfile != nil else { return }
+            self.updateZeehoStats(fps: fps, bitrate: bitrate)
         }
         receiver.onMotorcycleState = { [weak self] message in
             guard let self, self.running, self.outputMode.motorcycleProfile != nil else { return }
@@ -1180,9 +1268,325 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         card.layer.cornerCurve = .continuous
     }
 
+    // MARK: 车型选择（品牌 → 车型）、状态行、日志导出
+
+    private enum HeadUnitBrand: Int, CaseIterable {
+        case ninebot, zeeho, cfmoto, tailing, motorcycle
+
+        var title: String {
+            switch self {
+            case .ninebot: return CWL("九号")
+            case .zeeho: return CWL("极核")
+            case .cfmoto: return CWL("春风")
+            case .tailing: return CWL("台铃")
+            case .motorcycle: return CWL("摩托（实验）")
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .ninebot, .zeeho: return "scooter"
+            case .cfmoto: return "car.fill"
+            case .tailing: return "car"
+            case .motorcycle: return "bicycle"
+            }
+        }
+        var color: UIColor {
+            switch self {
+            case .ninebot: return .systemGreen
+            case .zeeho: return .systemBlue
+            case .cfmoto: return .systemTeal
+            case .tailing: return .systemOrange
+            case .motorcycle: return .systemPurple
+            }
+        }
+    }
+
+    private func brand(of mode: HeadUnitOutput) -> HeadUnitBrand {
+        switch mode {
+        case .ninebot, .ninebotSeven, .ninebot43: return .ninebot
+        case .zeeho, .zeehoAE4i, .zeehoSEPlus, .zeehoAE2: return .zeeho
+        case .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR: return .cfmoto
+        case .tailing: return .tailing
+        default: return .motorcycle
+        }
+    }
+
+    private func modelChoiceSection() -> SettingsSection {
+        SettingsSection(CWL("车型"), [
+            .control(CWL("车型选择"), icon: ("car.fill", .systemIndigo), modelMenuButton)
+        ])
+    }
+
+    /// 车型简称：去掉品牌前缀，避免下拉行被撑成多行。
+    private func shortTitle(_ mode: HeadUnitOutput) -> String {
+        let title = mode.title
+        let brand = brand(of: mode).title
+        for prefix in [brand, CWL("摩托")] where !prefix.isEmpty {
+            if title.hasPrefix(prefix) {
+                let rest = title.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+                if !rest.isEmpty { return rest }
+            }
+        }
+        return title
+    }
+
+    /// 品牌 → 车型的原生下拉菜单。
+    private func rebuildModelMenu() {
+        modelMenuButton.configuration?.title = shortTitle(outputMode)
+        let directTitles: [HeadUnitOutput] = [.browser, .carLife, .airPlay]
+        let directItems = directTitles.map { mode in
+            UIAction(title: mode.title, state: outputMode == mode ? .on : .off) { [weak self] _ in
+                self?.choose(mode)
+            }
+        }
+        var children: [UIMenuElement] = [UIMenu(title: CWL("直接输出"), options: .displayInline, children: directItems)]
+        for brand in HeadUnitBrand.allCases {
+            let items = HeadUnitOutput.menuOrder
+                .filter { self.brand(of: $0) == brand }
+                .map { mode in
+                    UIAction(title: mode.title, state: outputMode == mode ? .on : .off) { [weak self] _ in
+                        self?.choose(mode)
+                    }
+                }
+            guard !items.isEmpty else { continue }
+            children.append(UIMenu(title: brand.title,
+                                   image: UIImage(systemName: brand.symbol),
+                                   children: items))
+        }
+        modelMenuButton.menu = UIMenu(title: "", children: children)
+    }
+
+    private func choose(_ mode: HeadUnitOutput) {
+        guard let index = HeadUnitOutput.menuOrder.firstIndex(of: mode) else { return }
+        headUnitOutput.selectedSegmentIndex = index
+        headUnitOutputChanged()
+        // 留在当前「输出设置」页，不跳回主菜单。
+    }
+
+    // MARK: 极核卡片：标题与实时状态
+
+    private func updateConnectionCardTitle() {
+        rebuildModelMenu()
+        zeehoCardTitleLabel?.text = "\(outputMode.title)仪表连接"
+    }
+
+    /// 连接失败时汇总“能查到的信息”，写日志并用小字显示在极核卡片里。
+    private func zeehoFailureSummary(_ raw: String) -> String {
+        let local = ReceiverConfiguration.wifiIPv4Address() ?? "-"
+        let target = usesAutomaticZeehoAddress
+            ? CWL("自动查找")
+            : (activeZeehoAddressField.text?.isEmpty == false ? activeZeehoAddressField.text! : "-")
+        let ssid = WiFiPresetStore.selected()?.ssid ?? "-"
+        var ports: [String] = []
+        for port in ["10930", "10922", "10711", "10710"] where raw.contains(port) { ports.append(port) }
+        let portText = ports.isEmpty ? CWL("端口未知") : CWL("涉及端口") + " " + ports.joined(separator: "/")
+        return CWL("本机 {1} → 仪表 {2}（Wi-Fi：{3}）· {4} · 原始错误：{5}",
+                   [local, target, ssid, portText, raw])
+    }
+
+    /// 按仪表上报的分辨率自动匹配极核车型（仅在未投屏时切换，避免打断会话）。
+    private func autoSelectModel(for sizeText: String) {
+        guard !running, outputMode.zeehoProfile != nil else { return }
+        let target: HeadUnitOutput?
+        switch sizeText {
+        case "2048×968": target = .zeehoAE4i
+        case "1024×480", "1024×488": target = .zeehoAE2
+        default: target = nil
+        }
+        guard let target, target != outputMode else { return }
+        guard let index = HeadUnitOutput.menuOrder.firstIndex(of: target) else { return }
+        headUnitOutput.selectedSegmentIndex = index
+        headUnitOutputChanged()
+        log(CWL("已按仪表上报 {1} 自动切换到「{2}」", [sizeText, target.title]))
+    }
+
+    /// 从日志里识别仪表型号与分辨率，并给出选择提示。
+    /// 极核连接失败后的处理：
+    /// - 分辨率不匹配（选错车型）→ 自动换一次车型，不做无意义的重连；
+    /// - 投屏真的断了（会话关闭/超时）→ 自动重连，最多 3 次。
+    private func handleZeehoFailure(_ message: String) {
+        let isMismatch = message.contains(CWL("配置不符")) || message.contains(CWL("媒体尺寸"))
+        guard isMismatch else {
+            scheduleAutoReconnect()
+            return
+        }
+        guard !mismatchFixAttempted else {
+            log(CWL("仪表分辨率与当前车型仍不匹配，已停止自动重试。请在「输出设置 → 车型选择」里手动选择对应型号。"))
+            return
+        }
+        mismatchFixAttempted = true
+        let sizeText = Self.parseSize(from: message)
+        if let sizeText, let target = Self.model(for: sizeText) {
+            guard let index = HeadUnitOutput.menuOrder.firstIndex(of: target) else { return }
+            headUnitOutput.selectedSegmentIndex = index
+            headUnitOutputChanged()
+            log(CWL("仪表上报 {1}，当前车型不匹配，已自动切换到「{2}」并重启一次。", [sizeText, target.title]))
+            autoReconnectAttempts = 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self, self.running else { return }
+                self.stop()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, !self.running else { return }
+                    self.toggleReceiver()
+                }
+            }
+            return
+        }
+        log(CWL("仪表分辨率与当前车型不匹配，且无法判断对应型号。请在「输出设置 → 车型选择」里手动选择。"))
+    }
+
+    /// 从错误文本里解析分辨率，如 “2048×968”。
+    private static func parseSize(from text: String) -> String? {
+        guard let range = text.range(of: "\\d{3,4}[×xX]\\d{3,4}", options: .regularExpression) else { return nil }
+        return String(text[range]).replacingOccurrences(of: "x", with: "×")
+            .replacingOccurrences(of: "X", with: "×")
+    }
+
+    /// 分辨率 → 车型。
+    private static func model(for sizeText: String) -> HeadUnitOutput? {
+        switch sizeText {
+        case "2048×968": return .zeehoAE4i
+        case "1024×480", "1024×488": return .zeehoAE2
+        default: return nil
+        }
+    }
+
+    /// 仪表断开后自动“停止 + 重新启动”，省掉手动两步；连续 5 次失败就收手并给提示。
+    private func scheduleAutoReconnect() {
+        // 官方自带「自动重启」开关时交给它，避免两套重启互相触发。
+        guard !autoRestartSwitch.isOn else { return }
+        guard running, outputMode.zeehoProfile != nil, !autoReconnectScheduled else { return }
+        guard autoReconnectAttempts < 3 else {
+            autoReconnectScheduled = false
+            let text = CWL("已连续 3 次自动重连失败，先停在这里。请检查：手机是否还连着仪表 Wi-Fi、仪表是否已打开投屏；确认后点「启动本机 CarPlay」即可。")
+            log(text)
+            updateZeehoStatus(text)
+            return
+        }
+        autoReconnectScheduled = true
+        autoReconnectAttempts += 1
+        let attempt = autoReconnectAttempts
+        log(CWL("仪表连接中断，1.5 秒后自动重连（第 {1} 次）", [String(attempt)]))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            self.autoReconnectScheduled = false
+            guard self.running else { return }
+            self.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, !self.running else { return }
+                self.toggleReceiver()
+            }
+        }
+    }
+
+    @discardableResult
+    private func saveLogFile() -> URL? {
+        guard !lines.isEmpty else { return nil }
+        let manager = FileManager.default
+        guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        if let existing = try? manager.contentsOfDirectory(at: documents, includingPropertiesForKeys: nil) {
+            for url in existing where url.lastPathComponent.hasPrefix("CarWithin-日志") && url.pathExtension == "txt" {
+                try? manager.removeItem(at: url)
+            }
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-"
+        let url = documents.appendingPathComponent("CarWithin-日志-\(ver)-\(formatter.string(from: Date())).txt")
+        do {
+            try logExportText.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            log(CWL("日志保存失败：{1}", [String(describing: error.localizedDescription)]))
+            return nil
+        }
+    }
+
+    private func detectMeterInfo(_ message: String) {
+        var changed = false
+        if let range = message.range(of: "HUName=\"") {
+            let rest = message[range.upperBound...]
+            if let end = rest.firstIndex(of: "\"") {
+                let name = String(rest[..<end])
+                if name != meterName { meterName = name; changed = true }
+            }
+        }
+        if let range = message.range(of: CWL("仪表报告 ")) {
+            let rest = message[range.upperBound...]
+            if let token = rest.split(separator: " ").first, token.contains("×"), token.count <= 12 {
+                let text = String(token)
+                if text != meterSizeText {
+                    meterSizeText = text
+                    changed = true
+                    autoSelectModel(for: text)
+                    if text == "2048×968", outputMode.zeehoProfile != nil, outputMode != .zeehoAE4i, !running {
+                        log(CWL("检测到仪表上报 2048×968，建议在「输出设置 → 车型选择」里选择「极核 AE4i Pro+ 6.2 寸」。"))
+                    }
+                }
+            }
+        }
+        if changed { reloadVisibleSettings() }
+    }
+
+    private func updateZeehoStats(fps: Double, bitrate: Int) {
+        let target = selectedZeehoFrameRate.rawValue
+        let bitrateChoice: String
+        if outputMode == .zeehoAE4i {
+            let option = selectedZeehoAE4iBitrate
+            bitrateChoice = option == .auto ? CWL("自动") : "\(option.rawValue) Mbit/s"
+        } else {
+            bitrateChoice = CWL("自动")
+        }
+        let profile = outputMode == .zeehoAE4i && selectedZeehoAE4iEncodeProfile == .main ? "Main" : "Baseline"
+        let meter = [meterName, meterSizeText].compactMap { $0 }.joined(separator: " · ")
+        let stats = String(format: CWL("帧率 %.1f/%d · 码率 %.1f/%@ · 编码 %@"),
+                           fps, target, Double(bitrate) / 1_000_000, bitrateChoice, profile)
+        zeehoStatsLabel.text = meter.isEmpty ? stats : meter + " · " + stats
+        zeehoStatsLabel.isHidden = false
+    }
+
+    // MARK: 预览门控：外部输出连上仪表后才显示画面
+
+    private func prepareOutputGate() {
+        awaitingOutputConnection = waitsForExternalOutput
+        outputConnected = false
+        autoReconnectAttempts = 0
+        mismatchFixAttempted = false
+    }
+
+    private func markOutputConnected() {
+        autoReconnectAttempts = 0
+        awaitingOutputConnection = false
+        outputConnected = true
+        refreshInlinePreview()
+    }
+
+    private func refreshInlinePreview() {
+        let ready = !awaitingOutputConnection || outputConnected
+        inlineVideoContainer.isHidden = !(displayedVideo && ready)
+        if displayedVideo { videoActions.isHidden = !ready }
+    }
+
+    // MARK: 日志导出与自动存档
+
+    private var logExportText: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "-"
+        let build = info["CFBundleVersion"] as? String ?? "-"
+        let header = [
+            "CarWithin \(version)（\(build)）日志",
+            "导出时间：\(DateFormatter.localizedString(from: Date(), dateStyle: .medium, timeStyle: .medium))",
+            "版本：\(version)（\(build)）",
+            "车型：\(outputMode.title)",
+            "系统：\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+        ]
+        return header.joined(separator: "\n") + "\n\n" + lines.joined(separator: "\n")
+    }
+
     @discardableResult
     private func configureConnectionCard(_ card: UIStackView, title: String, symbol: String, color: UIColor,
-                                         instructions: String, status: UILabel) -> UILabel {
+                                         instructions: String, status: UILabel,
+                                         onTitle: ((UILabel) -> Void)? = nil) -> UILabel {
         configureOutputCard(card)
         let icon = UIImageView(image: UIImage(systemName: symbol))
         icon.tintColor = color
@@ -1192,6 +1596,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         titleLabel.text = title
         titleLabel.font = .preferredFont(forTextStyle: .headline)
         titleLabel.adjustsFontForContentSizeCategory = true
+        onTitle?(titleLabel)
         let header = UIStackView(arrangedSubviews: [icon, titleLabel])
         header.spacing = 8; header.alignment = .center
         let help = UILabel()
@@ -1298,8 +1703,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             config.zeehoProfile = profile
             config.zeehoFrameRate = selectedZeehoFrameRate
             config.zeehoVideoMode = selectedZeehoVideoMode
-            config.zeehoBitrate = outputMode == .zeehoAE4i ? selectedZeehoAE4iBitrate : .auto
-            config.zeehoEncodeProfile = outputMode == .zeehoAE4i ? selectedZeehoAE4iEncodeProfile : .baseline
+            if outputMode == .zeehoAE4i {
+                config.zeehoBitrate = selectedZeehoAE4iBitrate
+                config.zeehoEncodeProfile = selectedZeehoAE4iEncodeProfile
+            } else if outputMode == .zeehoSEPlus {
+                config.zeehoBitrate = selectedZeehoSEPlusBitrate
+                config.zeehoEncodeProfile = selectedZeehoSEPlusEncodeProfile
+            } else {
+                config.zeehoBitrate = .auto
+                config.zeehoEncodeProfile = .baseline
+            }
+            config.cfmotoBitrate = selectedCfmotoBitrate
+            config.cfmotoEncodeProfile = selectedCfmotoEncodeProfile
             config.zeehoAutomaticAddress = usesAutomaticZeehoAddress
             config.zeehoAddress = (activeZeehoAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1371,7 +1786,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             videoSurface.trailingAnchor.constraint(equalTo: container.trailingAnchor), videoSurface.topAnchor.constraint(equalTo: container.topAnchor),
             videoSurface.bottomAnchor.constraint(equalTo: container.bottomAnchor)]
         NSLayoutConstraint.activate(fullscreenConstraints)
-        if !sessionHasVehicleButton { addFullscreenExitButton(to: container) }
+        // 不论 CarPlay 是否自己画了车辆按钮，都保留退出按钮，避免困在全屏里。
+        addFullscreenExitButton(to: container)
+        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(hideFullscreen))
+        twoFingerTap.numberOfTouchesRequired = 2
+        container.addGestureRecognizer(twoFingerTap)
         navigationController?.setNavigationBarHidden(true, animated: false)
         setNeedsStatusBarAppearanceUpdate(); setNeedsUpdateOfHomeIndicatorAutoHidden()
         if UIDevice.current.userInterfaceIdiom == .pad {
@@ -1691,6 +2110,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             guard saveSettings(config) else { return }
             if keepAliveSwitch.isOn { keepAlive.start() }
+            prepareOutputGate()
             view.endEditing(true); running = true; modeControl.isEnabled = false; setEditing(false)
             antBMS.recordingVehicleName = headUnitOutput.selectedTitle
             antBMS.setReceiving(true)
@@ -1726,6 +2146,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             // Waiting until willResignActive can fail to acquire an audio session on CarAudio.
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
+            prepareOutputGate()
             running = true; modeControl.isEnabled = false; setEditing(false)
             antBMS.recordingVehicleName = headUnitOutput.selectedTitle
             antBMS.setReceiving(true)
@@ -1764,6 +2185,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
         if keepAliveSwitch.isOn { keepAlive.start() }
         view.endEditing(true)
+        prepareOutputGate()
         running = true; modeControl.isEnabled = false; setEditing(false)
         antBMS.recordingVehicleName = headUnitOutput.selectedTitle
         antBMS.setReceiving(true)
@@ -1888,6 +2310,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         modeChanged()
         statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : CWL("已停止")
         log(CWL("CarPlay 接收已停止"))
+        _ = saveLogFile()
     }
 
     private func clearStartupHint() {
@@ -2017,6 +2440,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zeeho62AutomaticSwitch.isEnabled = value
         zeehoSEPlusFrameRateControl.isEnabled = value
         zeehoSEPlusCanvasControl.isEnabled = value
+        cfmotoBitrateControl.isEnabled = value
+        cfmotoEncodeProfileControl.isEnabled = value
+        zeehoSEPlusBitrateControl.isEnabled = value
+        zeehoSEPlusEncodeProfileControl.isEnabled = value
         zeehoSEPlusVideoModeControl.isEnabled = value
         motorcycleAddressField.isEnabled = value
         eryaVideoPortField.isEnabled = value; eryaControlPortField.isEnabled = value
@@ -2202,12 +2629,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        lines.append("\(timestamp)  \(message)"); if lines.count > 5000 { lines.removeFirst(lines.count - 5000) }
         if logView.window != nil {
             logView.text = lines.joined(separator: "\n")
             if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
         }
         LocalDiagnosticLog.append("\(timestamp)  \(message)")
+        detectMeterInfo(message)
+        if let range = message.range(of: CWL("极核连接失败（原始）：")) {
+            let raw = String(message[range.upperBound...])
+            handleZeehoFailure(raw)
+            let summary = zeehoFailureSummary(raw)
+            log(CWL("[诊断] ") + summary)
+            zeehoStatsLabel.text = CWL("诊断：") + summary
+            zeehoStatsLabel.isHidden = false
+        }
         NSLog("[CarWithin] %@", message)
     }
 }
@@ -2302,6 +2738,18 @@ extension ReceiverViewController {
         zeehoSEPlusFrameRateControl.addTarget(self, action: #selector(zeehoFrameRateChanged), for: .valueChanged)
         zeehoSEPlusCanvasControl.selectedSegmentIndex = (ZeehoCanvas(rawValue: defaults.integer(forKey: "zeehoSEPlusCanvas")) ?? .wide).rawValue
         zeehoSEPlusCanvasControl.addTarget(self, action: #selector(zeehoVideoSettingsChanged), for: .valueChanged)
+        let savedSEPlusBitrate = ZeehoBitrate(rawValue: defaults.integer(forKey: "zeehoSEPlusBitrate")) ?? .auto
+        zeehoSEPlusBitrateControl.selectedSegmentIndex = ZeehoBitrate.allCases.firstIndex(of: savedSEPlusBitrate) ?? 0
+        zeehoSEPlusBitrateControl.addTarget(self, action: #selector(zeehoVideoSettingsChanged), for: .valueChanged)
+        let savedSEPlusProfile = ZeehoEncodeProfile(rawValue: defaults.integer(forKey: "zeehoSEPlusEncodeProfile")) ?? .baseline
+        zeehoSEPlusEncodeProfileControl.selectedSegmentIndex = ZeehoEncodeProfile.allCases.firstIndex(of: savedSEPlusProfile) ?? 0
+        zeehoSEPlusEncodeProfileControl.addTarget(self, action: #selector(zeehoVideoSettingsChanged), for: .valueChanged)
+        let savedCfmotoBitrate = ZeehoBitrate(rawValue: defaults.integer(forKey: "cfmotoBitrate")) ?? .auto
+        cfmotoBitrateControl.selectedSegmentIndex = ZeehoBitrate.allCases.firstIndex(of: savedCfmotoBitrate) ?? 0
+        cfmotoBitrateControl.addTarget(self, action: #selector(cfmotoEncodingChanged), for: .valueChanged)
+        let savedCfmotoProfile = ZeehoEncodeProfile(rawValue: defaults.integer(forKey: "cfmotoEncodeProfile")) ?? .baseline
+        cfmotoEncodeProfileControl.selectedSegmentIndex = ZeehoEncodeProfile.allCases.firstIndex(of: savedCfmotoProfile) ?? 0
+        cfmotoEncodeProfileControl.addTarget(self, action: #selector(cfmotoEncodingChanged), for: .valueChanged)
         zeehoSEPlusVideoModeControl.selectedSegmentIndex = (ZeehoVideoMode(rawValue: defaults.integer(forKey: "zeehoSEPlusVideoMode")) ?? .transcode).rawValue
         let savedAE4iFrameRate = ZeehoFrameRate(rawValue: defaults.integer(forKey: "zeehoAE4iFrameRate")) ?? .fps25
         zeehoAE4iFrameRateControl.selectedSegmentIndex = ZeehoFrameRate.allCases.firstIndex(of: savedAE4iFrameRate) ?? 0
@@ -2384,9 +2832,19 @@ extension ReceiverViewController {
     @objc private func zeehoFrameRateChanged() {
         guard !running else { return }
         UserDefaults.standard.set(selectedZeehoFrameRate.rawValue, forKey: "zeehoSEPlusFrameRate")
+        UserDefaults.standard.set(selectedZeehoSEPlusBitrate.rawValue, forKey: "zeehoSEPlusBitrate")
+        UserDefaults.standard.set(selectedZeehoSEPlusEncodeProfile.rawValue, forKey: "zeehoSEPlusEncodeProfile")
         refreshVideoOutputSummary()
         reloadVisibleSettings()
     }
+    @objc private func cfmotoEncodingChanged() {
+        guard !running else { return }
+        UserDefaults.standard.set(selectedCfmotoBitrate.rawValue, forKey: "cfmotoBitrate")
+        UserDefaults.standard.set(selectedCfmotoEncodeProfile.rawValue, forKey: "cfmotoEncodeProfile")
+        refreshVideoOutputSummary()
+        reloadVisibleSettings()
+    }
+
     @objc private func zeehoVideoSettingsChanged() {
         guard !running else { return }
         UserDefaults.standard.set(selectedZeehoCanvas.rawValue, forKey: "zeehoSEPlusCanvas")
@@ -2454,6 +2912,7 @@ extension ReceiverViewController {
         }
     }
     @objc private func headUnitOutputChanged() {
+        updateConnectionCardTitle()
         saveMotorcycleAddress()
         motorcycleScanGeneration += 1; motorcycleScanner?.stop(); motorcycleScanner = nil
         loadMotorcycleAddress()
@@ -2663,7 +3122,11 @@ extension ReceiverViewController {
                 }) { [unowned self] in self.wifiForm(adding: true) })
             }
             connection.append(.page(CWL("Wi-Fi 预设"), icon: ("list.bullet", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
-            connection.append(.control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput))
+            connection.append(SettingsRow(
+                title: CWL("当前输出"),
+                icon: ("point.3.connected.trianglepath.dotted", .systemIndigo),
+                detail: { [unowned self] in self.headUnitOutput.selectedTitle },
+                kind: .info))
             connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
             if outputMode == .browser {
                 connection.append(.page(CWL("HTTPS 设置"), icon: ("lock.shield", .systemBlue)) { [unowned self] in self.httpsSettingsPage() })
@@ -3060,6 +3523,12 @@ extension ReceiverViewController {
 
     fileprivate func headUnitPage() -> SettingsPageController {
         page(CWL("输出设置")) { [unowned self] in
+            [self.modelChoiceSection()] + self.headUnitSections()
+        }
+    }
+
+    /// 输出设置页原有内容，按当前车型给出分区。
+    private func headUnitSections() -> [SettingsSection] {
             switch outputMode {
             case .browser: return browserOutputSections()
             case .carLife: return carLifeOutputSections()
@@ -3075,6 +3544,9 @@ extension ReceiverViewController {
                 }
                 var rows: [SettingsRow] = []
                 rows.append(.control("自动查找仪表 IP", icon: ("network", .systemBlue), outputMode == .zeehoSEPlus ? zeehoSEPlusAutomaticSwitch : zeeho62AutomaticSwitch))
+                if outputMode == .zeeho {
+                    rows.append(.info(CWL("帧率与编码"), CWL("该型号（旧协议栈）固定 25 FPS / Baseline")))
+                }
                 if outputMode == .zeehoAE4i {
                     rows.append(.info(CWL("画面规格"), CWL("跟随仪表上报尺寸 · 最高 2048×968 · H.264")))
                     rows.append(.control(CWL("仪表目标帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), zeehoAE4iFrameRateControl))
@@ -3085,6 +3557,9 @@ extension ReceiverViewController {
                 if outputMode == .zeehoSEPlus {
                     rows.append(.control(CWL("仪表目标帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), zeehoSEPlusFrameRateControl))
                     rows.append(.control("CarPlay 画面", icon: ("aspectratio", .systemGreen), zeehoSEPlusCanvasControl))
+                    rows.append(.control(CWL("编码码率"), icon: ("speedometer", .systemOrange), zeehoSEPlusBitrateControl))
+                    rows.append(.control(CWL("编码档位"), icon: ("film", .systemIndigo), zeehoSEPlusEncodeProfileControl))
+                    rows.append(.info(CWL("当前编码参数"), "\(selectedZeehoSEPlusBitrate.title) · \(selectedZeehoSEPlusEncodeProfile.title)"))
                     rows.append(.control("视频发送方式", icon: ("film", .systemIndigo), zeehoSEPlusVideoModeControl))
                     rows.append(.info("当前发送方式", selectedZeehoVideoMode.title))
                     rows.append(.info(CWL("使用说明"), "全宽适合本机 1600×770 仪表。直传兼容性待实测，黑屏时改回兼容转码。25 FPS 或启用 BMS 卡片时自动使用转码。锁屏时暂停手机预览，后台保持需开启。"))
@@ -3094,13 +3569,19 @@ extension ReceiverViewController {
                 } else {
                     rows.append(.field(CWL("仪表 IP 地址"), activeZeehoAddressField, placeholder: "192.168.0.1"))
                 }
+                let meterText = [meterName ?? "-", meterSizeText ?? "-"].joined(separator: " · ")
+                rows.append(.info(CWL("本机仪表"), meterText))
                 rows.append(.note(zeehoStatus))
                 return [SettingsSection(name, footer: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
             case .cfmoto5, .cfmoto62:
-                return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入春风仪表 Wi-Fi 并开启仪表投屏，TCP 10920/10921/10922，探测 10930。留空 IP 时尝试同网段 .1，失败请填写实际仪表 IP。", [
+                var cfmotoRows: [SettingsRow] = [
                     .field(CWL("仪表 IP 地址"), cfmotoAddressField, placeholder: "留空尝试 .1"),
+                    .control(CWL("编码码率"), icon: ("speedometer", .systemOrange), cfmotoBitrateControl),
+                    .control(CWL("编码档位"), icon: ("film", .systemIndigo), cfmotoEncodeProfileControl),
+                    .info(CWL("当前参数"), "\(selectedCfmotoBitrate.title) · \(selectedCfmotoEncodeProfile.title)"),
                     .note(cfmotoStatus)
-                ])]
+                ]
+                return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入春风仪表 Wi-Fi 并开启仪表投屏，TCP 10920/10921/10922，探测 10930。留空 IP 时尝试同网段 .1，失败请填写实际仪表 IP。帧率由仪表协议决定。", cfmotoRows)]
             case .ninebot, .ninebotSeven, .ninebot43:
                 let fiveInch = outputMode == .ninebot
                 let startup = ninebotInstructions
@@ -3119,6 +3600,7 @@ extension ReceiverViewController {
                 return [
                     SettingsSection(headUnitOutput.selectedTitle, [
                         .field(CWL("仪表 IP 地址"), activeNinebotAddressField, placeholder: outputMode == .ninebot43 ? "192.168.169.1" : "192.168.1.1"),
+                        .info(CWL("帧率与编码"), CWL("九号由仪表协议固定（5 寸 848×480@30、7 寸 1024×600@25），不支持调节")),
                         .note(ninebotStatus)
                     ]),
                     SettingsSection(CWL("使用说明"), instructions)
@@ -3138,9 +3620,9 @@ extension ReceiverViewController {
                         self.scanMotorcycleBluetooth()
                     })
                 }
+                rows.append(.info(CWL("帧率与编码"), CWL("该车型由仪表协议协商决定，不支持在 App 内调节")))
                 return [SettingsSection(profile.title, footer: profile.instructions, rows)]
             }
-        }
     }
 
     private func airPlayOutputSections() -> [SettingsSection] {
@@ -3435,7 +3917,7 @@ extension ReceiverViewController {
     fileprivate func logPage() -> SettingsPageController {
         let controller = page(CWL("日志")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
+                SettingsSection(footer: CWL("版本 {1}（{2}）· 最近 5000 条，不含 Wi-Fi 密码和 MFi 私钥。停止 CarPlay 时会自动存档到「文件」App → 我的 iPhone → CarWithin。", [Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-", Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"]), [.view(logView)]),
                 SettingsSection([.action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
                     self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
                 }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
@@ -3502,7 +3984,7 @@ extension ReceiverViewController {
         page(CWL("关于")) { [unowned self] in
             [
                 SettingsSection([.view(self.aboutIdentityCard())]),
-                SettingsSection(footer: "Copyright © 2026 xmz28", self.aboutLinks())
+                SettingsSection(footer: "Copyright © 2026 xmz28", self.aboutLinks() + [.info(CWL("极核 AE4i Pro+ 适配"), CWL("飞扬大大 · 大肥鱼（AI 助手）"))])
             ]
         }
     }
@@ -3552,7 +4034,6 @@ extension ReceiverViewController {
     }
 
 }
-
 extension ReceiverViewController: UIDocumentPickerDelegate {
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first, !running else { return }

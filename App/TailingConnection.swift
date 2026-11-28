@@ -156,10 +156,22 @@ final class TailingConnection: @unchecked Sendable {
         let socket = try videoSocket()
         let pullStarted = ProcessInfo.processInfo.systemUptime
         let request: TailingProtocol.Auxiliary
-        do {
-            request = try TailingProtocol.readAuxiliary { try socket.readExactly($0, timeout: 5) }
-        } catch {
-            throw terminalError(or: TailingError.channel(CWL("等待视频拉帧请求"), error))
+        var attempt = 0
+        while true {
+            do {
+                request = try TailingProtocol.readAuxiliary { try socket.readExactly($0, timeout: attempt == 0 ? 5 : 3) }
+                break
+            } catch {
+                // 蓝牙放歌会和仪表 Wi-Fi 抢 2.4G，几秒抖动不该让整个投屏消失：
+                // 会话仍健康时重试两次，只有确实断了才结束。
+                attempt += 1
+                try checkHealth()
+                if attempt < 3 {
+                    log(CWL("仪表拉帧超时，重试 {1}/2（蓝牙放歌或 Wi-Fi 抖动都可能导致）", [String(describing: attempt)]))
+                    continue
+                }
+                throw terminalError(or: TailingError.channel(CWL("等待视频拉帧请求超时（已重试 2 次）"), error))
+            }
         }
         let pullWait = ProcessInfo.processInfo.systemUptime - pullStarted
         guard request.command == 0x72, request.payload.isEmpty else {
@@ -220,8 +232,15 @@ final class TailingConnection: @unchecked Sendable {
 
     /// 输入诊断：按字节打印仪表发来的输入帧，用来确认按键/触摸的真实格式。
     private func logInput(_ name: String, _ payload: Data) {
-        let head = payload.prefix(48).map { String(format: "%02x", $0) }.joined(separator: " ")
-        log("[输入诊断] \(name) \(payload.count) 字节: \(head)\(payload.count > 48 ? " …" : "")")
+        // 诊断用：完整打印（上限 2KB），JSON 之类还能直接读出内容。
+        let limit = 2048
+        let head = payload.prefix(limit).map { String(format: "%02x", $0) }.joined(separator: " ")
+        let text = String(data: payload.prefix(limit), encoding: .utf8)?
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        let extra = (text?.isEmpty == false) ? " | \(text!)" : ""
+        log("[输入诊断] \(name) \(payload.count) 字节: \(head)\(payload.count > limit ? " …" : "")\(extra)")
     }
 
     private func accept(_ server: TailingSocket, port: UInt16) {
@@ -388,6 +407,8 @@ final class TailingConnection: @unchecked Sendable {
         condition.unlock()
     }
 
+    private var loggedCommands = Set<UInt32>()
+
     private func auxiliary(_ socket: TailingSocket) throws {
         while true {
             // 此通道可能长时间空闲，停止通过 shutdown 唤醒。
@@ -398,6 +419,14 @@ final class TailingConnection: @unchecked Sendable {
             }
             var payload = Data()
             let response: UInt16
+            // 控制消息时间线：每条命令首次出现记一条，0x103b0（通道注册）每次完整打印，
+            // 方便对照“仪表什么时候断开、最后一条消息是什么”。
+            if loggedCommands.insert(UInt32(request.command)).inserted {
+                log(String(format: "[控制] 0x%08x %d 字节（首次）", UInt32(request.command), request.payload.count))
+            }
+            if UInt32(request.command) == 0x103b0 {
+                logInput(String(format: "通道注册 0x%08x", request.command), request.payload)
+            }
             switch request.command {
             case 0x10:
                 guard request.payload.count >= 32 else {

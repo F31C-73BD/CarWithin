@@ -22,7 +22,8 @@ final class ZeehoOutput {
                bitrateOverride: Int? = nil, encodeProfile: ZeehoEncodeProfile = .baseline,
                videoMode: ZeehoVideoMode = .transcode, sourceSize: InstrumentFrameSize? = nil,
                phone: TailingPhoneInfo, onState: @escaping (String) -> Void,
-               onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void) {
+               onLog: @escaping (String) -> Void, onStats: ((Double, Int) -> Void)? = nil,
+               requestKeyframe: @escaping () -> Void) {
         stop()
         // 自动档按像素数放大码率（2048×968 是旧款 1024×480 的 4 倍，再留余量给文字边缘），
         // 手动档直接采用用户选的 Mbit/s；上限 24 Mbit/s 是为了压住帧率抖动。
@@ -36,7 +37,8 @@ final class ZeehoOutput {
                            sourceSize: sourceSize ?? profile.preferredSize, bitrate: bitrate,
                            prioritizeQuality: profile.prioritizesEncodingQuality,
                            profileLevel: level, encodeProfileName: encodeProfile.title, phone: phone,
-                           onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
+                           onState: onState, onLog: onLog, onStats: onStats,
+                           requestKeyframe: requestKeyframe)
         session = next
         let overlay = bmsImage, configuration = bmsConfiguration
         queue.async {
@@ -78,6 +80,7 @@ final class ZeehoOutput {
         private let prioritizeQuality: Bool
         private let profileLevel: CFString
         private let encodeProfileName: String
+        private let onStats: ((Double, Int) -> Void)?
         private var usesRelay: Bool
         private var isRelaying: Bool { lock.withLock { usesRelay } }
         private let relayCondition = NSCondition()
@@ -112,7 +115,7 @@ final class ZeehoOutput {
              videoMode: ZeehoVideoMode, sourceSize: InstrumentFrameSize, bitrate: Int,
              prioritizeQuality: Bool, profileLevel: CFString, encodeProfileName: String,
              phone: TailingPhoneInfo, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-             requestKeyframe: @escaping () -> Void) {
+             onStats: ((Double, Int) -> Void)?, requestKeyframe: @escaping () -> Void) {
             self.queue = queue
             self.frameRate = frameRate
             self.sourceSize = sourceSize
@@ -120,6 +123,7 @@ final class ZeehoOutput {
             self.prioritizeQuality = prioritizeQuality
             self.profileLevel = profileLevel
             self.encodeProfileName = encodeProfileName
+            self.onStats = onStats
             self.usesRelay = profile == .zeehoSEPlus && videoMode.effective(for: frameRate) == .relay
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                 profile: profile, phone: phone, log: onLog)
@@ -201,8 +205,9 @@ final class ZeehoOutput {
                     }
                 } catch {
                     if active {
-                        onLog(CWL("极核输出失败：{1}", [String(describing: error.localizedDescription)]))
-                        report(CWL("极核连接失败：{1}", [String(describing: error.localizedDescription)]))
+                        let raw = error.localizedDescription
+                        onLog(CWL("极核连接失败（原始）：{1}", [String(describing: raw)]))
+                        report(CWL("极核连接失败：{1}", [String(describing: Self.friendly(raw))]))
                     }
                 }
                 connection.close()
@@ -412,11 +417,19 @@ final class ZeehoOutput {
             } catch H264EncoderError.frameDropped {
                 return nil
             } catch {
+                // -12903 = VideoToolbox 会话失效（多在切前后台时出现）：
+                // 立刻丢掉旧会话，下一次编码即重建，并马上向上游请求关键帧，恢复通常 <300ms。
+                let nsError = error as NSError
                 encoder?.invalidate()
                 encoder = nil
                 lastKeyframe = -.infinity
                 lock.withLock { encoded = nil }
-                logCodecFailure(CWL("编码"), error)
+                if nsError.code == -12903 {
+                    logCodecFailure(CWL("编码器会话失效，已重建并请求关键帧"), error)
+                    requestKeyframe()
+                } else {
+                    logCodecFailure(CWL("编码"), error)
+                }
                 return nil
             }
         }
@@ -443,6 +456,7 @@ final class ZeehoOutput {
                     let rate = Double(counter) / duration
                     onLog(String(format: "极核实际发送 %.1f FPS，目标 %d FPS（%.1f 秒 / %u 帧）",
                                  rate, frameRate.rawValue, duration, counter))
+                    onStats?(rate, bitrate)
                     if isRelaying {
                         relayCondition.lock()
                         let inputs = relayInputFrames
@@ -462,6 +476,14 @@ final class ZeehoOutput {
                 relayPullTime = 0; relayWriteTime = 0
             }
             report("正在投屏 · \(size) · H.264 · 目标 \(frameRate.rawValue) FPS")
+        }
+
+        /// 把协议层错误翻译成用户看得懂的原因（原始错误仍写日志）。
+        static func friendly(_ raw: String) -> String {
+            if raw.contains("自动查找未发现仪表") || raw.contains("未发现仪表") {
+                return "手机没连上仪表 Wi-Fi，或仪表还没打开投屏（MotoPlay）。可关掉「自动查找仪表 IP」后手动填仪表地址再试。"
+            }
+            return InstrumentErrorText.friendly(raw)
         }
 
         private func logCodecFailure(_ stage: String, _ error: Error) {

@@ -59,6 +59,8 @@ final class NativeReceiver {
     private let zeeho = ZeehoOutput()
     private let zeeho62 = Zeeho62Legacy.ZeehoOutput()
     var onZeehoState: ((String) -> Void)?
+    /// Main thread: 极核投屏的实测帧率与生效码率（约每 5 秒一次）。
+    var onZeehoStats: ((Double, Int) -> Void)?
     private let ninebot = NinebotOutput()
     var onNinebotState: ((String) -> Void)?
     var onMotorcycleState: ((String) -> Void)?
@@ -141,6 +143,9 @@ final class NativeReceiver {
                         sourceSize: InstrumentFrameSize(width: configuration.width, height: configuration.height), phone: phone,
                         onState: { [weak self] in self?.onZeehoState?($0) },
                         onLog: { [weak self] in self?.log($0) },
+                        onStats: { [weak self] fps, bps in
+                            DispatchQueue.main.async { self?.onZeehoStats?(fps, bps) }
+                        },
                         requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("极核解码恢复")) })
                 }
             }
@@ -153,6 +158,8 @@ final class NativeReceiver {
                     model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
                     width: configuration.width, height: configuration.height, rotation: 1)
                 output.start(localAddress: configuration.address, targetAddress: target, phone: phone, profile: profile,
+                    bitrateOverride: configuration.cfmotoBitrate.bitsPerSecond,
+                    encodeProfile: configuration.cfmotoEncodeProfile,
                              onState: { [weak self] in self?.onCfmotoState?($0) },
                              onLog: { [weak self] in self?.log($0) },
                              requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },
